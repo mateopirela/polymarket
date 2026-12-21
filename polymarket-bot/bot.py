@@ -15,6 +15,8 @@ from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 from typing import Any
 
+from polymarket.errors import RequestRejectedError, UserInputError
+
 HERE = Path(__file__).resolve().parent
 # What the copied wallet traded: NFL half/quarter lines, plus soccer goals+assists props.
 NFL_TYPES = [
@@ -22,10 +24,16 @@ NFL_TYPES = [
     "second_half_team_totals", "second_half_totals", "first_half_totals", "exact_margin",
 ]
 PROP_TYPES = ["soccer_player_goals_plus_assists"]
-SETTLE = 600        # seconds a vanished order stays counted, in case its fill shows up late
-MIN_LIFE = 180      # never send a bid that would expire sooner than this
+SETTLE = 600        # seconds an order we never got an id for stays counted after it can no longer be resting
+MIN_LIFE = 300      # never send a bid that would expire sooner than this (the client refuses under 180)
 log = logging.getLogger("bot")
 D = lambda x: Decimal(str(x))
+
+
+def ended(status: Any) -> bool:
+    """True only when the exchange says the order was cancelled or thrown out. Anything else may still fill."""
+    s = str(status).upper().removeprefix("ORDER_STATUS_")
+    return s == "INVALID" or s.startswith(("CANCELED", "CANCELLED"))
 
 
 @dataclass
@@ -124,8 +132,16 @@ class Bot:
                  created=self.clock(), expires=expires, kickoff=kickoff, gone=None)
         self.l.d["orders"][key] = o
         self.l.save()  # before sending: if anything below fails, the money is already counted
-        r = self.secure.place_limit_order(asset_id=token, side=side, price=str(price), size=str(size),
-                                          post_only=side == "BUY", expiration=expires)
+        try:
+            r = self.secure.place_limit_order(asset_id=token, side=side, price=str(price), size=str(size),
+                                              post_only=side == "BUY", expiration=expires)
+        except (UserInputError, RequestRejectedError) as e:
+            if isinstance(e, RequestRejectedError) and (not 400 <= e.status < 500 or e.status == 408):
+                raise  # the exchange may have taken it: stays counted
+            log.warning("not sent: %s: %s", type(e).__name__, str(e)[:200])  # proof that no order exists
+            o["state"] = "done"
+            self.l.save()
+            return False
         if r.ok:
             o["id"], o["state"] = str(r.order_id), "live"
         elif r.code != "unknown":
@@ -159,28 +175,34 @@ class Bot:
                 o["matched"] = str(max(D(o["matched"]), D(open_[o["id"]].size_matched)))
                 o["gone"] = None
                 continue
-            filled = Decimal(0)
-            for t in self.secure.list_account_trades(asset_id=o["token"], after=str(int(o["created"]) - 60)).iter_items():
-                if t.status == "FAILED":
-                    continue
-                if o["id"] is None:
-                    for m in t.maker_orders:
+            if o["id"] is None:  # not resting either: it may have traded already
+                for t in self.secure.list_account_trades(asset_id=o["token"], after=str(int(o["created"]) - 60)).iter_items():
+                    for m in ([] if t.status == "FAILED" else t.maker_orders):
                         if str(m.order_id) not in known and (str(m.asset_id), m.side) == (o["token"], o["side"]) \
                                 and D(m.price) == D(o["price"]) and str(m.maker_address).lower() == str(self.secure.wallet).lower():
                             o["id"] = str(m.order_id)
                             known.add(o["id"])
                             break
-                if o["id"] is None:
-                    continue
-                if str(t.taker_order_id) == o["id"]:
-                    filled += D(t.size)
-                filled += sum((D(m.matched_amount) for m in t.maker_orders if str(m.order_id) == o["id"]), Decimal(0))
-            o["matched"] = str(min(D(o["size"]), max(D(o["matched"]), filled)))
-            o["gone"] = o["gone"] or now
-            settled = now - o["gone"] >= SETTLE
-            if o["id"] is None and o["expires"]:  # it could still be resting until it expires
-                settled = settled and now >= o["expires"] + SETTLE
-            if D(o["matched"]) >= D(o["size"]) or settled:
+                    if o["id"]:
+                        break
+            if o["id"] is None:  # no trace of it: counted until it can no longer be resting
+                o["gone"] = o["gone"] or now
+                if now - o["gone"] >= SETTLE and (not o["expires"] or now >= o["expires"] + SETTLE):
+                    o["state"] = "done"
+                continue
+            try:  # known order, not open: ask what became of it. No answer never means "unfilled".
+                x = self.secure.get_order(order_id=o["id"])
+            except RequestRejectedError as e:
+                if e.status != 404:
+                    raise
+                log.warning("order %s not found on the exchange: still counted", o["id"])
+                continue
+            o["matched"] = str(min(D(o["size"]), max(D(o["matched"]), D(x.size_matched))))
+            # Long past its own expiry a bid cannot fill any more, whatever word the exchange uses for it,
+            # unless the answer still calls it resting, which means the answer is old.
+            expired = bool(o["expires"]) and now >= o["expires"] + SETTLE
+            resting = str(x.status).upper().removeprefix("ORDER_STATUS_") in ("LIVE", "DELAYED")
+            if D(o["matched"]) >= D(o["size"]) or ended(x.status) or (expired and not resting):
                 o["state"] = "done"
         self.l.save()
 
@@ -217,7 +239,8 @@ class Bot:
                     return
                 if self.send(token, "BUY", self.cfg.price, size, kickoff, expires, m.slug or ""):
                     sent += 1
-                    room -= size * self.cfg.price
+                # the ledger knows what is reserved even when the answer was unclear; a dry run has no ledger entries
+                room = self.l.room(self.cfg, today) if self.secure else room - size * self.cfg.price
                 busy.add(token)
 
     def discover(self) -> None:
@@ -261,6 +284,16 @@ class Bot:
         self.l.save()
         log.info("markets %d | bids open %d ($%.2f) | net spent $%.2f | room left $%.2f", len(self.markets), len(self.l.live("BUY")),
                  self.l.reserved(), self.l.net_out(), self.l.room(self.cfg, self.l.d["day"]))
+
+    def check_location(self) -> bool:
+        """Blocked unless the check says otherwise. False means the check itself failed: ask again next round."""
+        self.blocked = True
+        try:
+            self.blocked = geoblocked()
+        except Exception as e:
+            log.warning("location check failed (%s): no new bids until it works", type(e).__name__)
+            return False
+        return True
 
     def panic(self) -> None:
         try:
@@ -318,10 +351,9 @@ def main() -> int:
         while not stopping:
             signal.alarm(120)
             try:
-                if secure and time.time() - last_geo > 3600:
-                    bot.blocked = True  # until proven otherwise
-                    bot.blocked, last_geo = geoblocked(), time.time()
-                bot.cycle()
+                if secure and time.time() - last_geo > 3600 and bot.check_location():
+                    last_geo = time.time()
+                bot.cycle()  # also when the check failed: it cancels the bids and keeps selling
                 failures = 0
             except Exception as e:
                 failures += 1
