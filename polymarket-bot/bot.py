@@ -371,6 +371,40 @@ def _setup_proxy() -> None:
     t.SyncTransport.__init__ = _patched
 
 
+def _public_client():
+    """PublicClient for market discovery. GAMMA_DIRECT=1 sends gamma (public market data,
+    not geoblocked) straight to the internet, bypassing the proxy; CLOB and everything
+    else still use the proxy. Useful when the proxy exits are flaky for gamma."""
+    from polymarket import PublicClient
+    if os.environ.get("GAMMA_DIRECT") != "1":
+        return PublicClient()
+    import httpx
+    from polymarket.clients._transport import SyncTransport
+    from polymarket.clients.public import PublicClient as PC
+    from polymarket._internal.context import SyncClientContext
+    from polymarket.environments import PRODUCTION
+    from polymarket._internal.environment import get_environment_config
+
+    cfg = get_environment_config(PRODUCTION)
+    direct = httpx.Client(
+        base_url=cfg.gamma_url,
+        timeout=httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=5.0),
+        http2=False,
+        trust_env=False,
+    )
+    ctx = SyncClientContext(
+        environment=PRODUCTION,
+        _resolved_environment_config=cfg,
+        gamma=SyncTransport(base_url=cfg.gamma_url, client=direct),
+        data=SyncTransport(base_url=cfg.data_url),
+        rfq=SyncTransport(base_url=cfg.rfq_url),
+        clob=SyncTransport(base_url=cfg.clob_url),
+    )
+    pc = PC()
+    pc._ctx = ctx
+    return pc
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--live", action="store_true", help="real orders (also needs CONFIRM_LIVE=yes)")
@@ -411,7 +445,7 @@ def main() -> int:
     for s in (signal.SIGINT, signal.SIGTERM):
         signal.signal(s, lambda *_: stopping.append(1))
     failures, last_geo = 0, time.time()
-    with PublicClient() as public:
+    with _public_client() as public:
         bot = Bot(cfg, Ledger(HERE / "ledger.json"), public, secure, HERE / "STOP")
         while not stopping:
             signal.alarm(120)
