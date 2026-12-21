@@ -437,6 +437,22 @@ def main() -> int:
         if secure.get_closed_only_mode():
             raise SystemExit("This account is close-only: it cannot open positions.")
     log.info("%s | most it can lose: $%s total, $%s per day", "REAL MONEY" if secure else "DRY RUN", cfg.max_total, cfg.max_daily)
+    status_path = HERE / "status.json"
+
+    def _status(**extra):
+        try:
+            data = {"live": bool(secure), "max_total": str(cfg.max_total), "max_daily": str(cfg.max_daily),
+                    "bid_usd": str(cfg.bid_usd), "bid_price": str(cfg.price), "exit_price": str(cfg.exit_price),
+                    "started": started_at, "updated": time.time(), "pid": os.getpid()}
+            data.update(extra)
+            tmp = status_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data))
+            tmp.replace(status_path)
+        except Exception:
+            pass
+
+    started_at = time.time()
+    _status()
 
     def timeout(*_):
         raise TimeoutError("cycle took too long")
@@ -454,9 +470,11 @@ def main() -> int:
                     last_geo = time.time()
                 bot.cycle()  # also when the check failed: it cancels the bids and keeps selling
                 failures = 0
+                _status(last_cycle=time.time(), failures=0)
             except Exception as e:
                 failures += 1
                 log.error("round failed (%d/10): %s: %s", failures, type(e).__name__, str(e)[:200])
+                _status(failures=failures, last_error=f"{type(e).__name__}: {str(e)[:160]}")
             signal.alarm(0)
             if args.once or failures >= 10:
                 break
