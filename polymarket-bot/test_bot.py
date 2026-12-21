@@ -12,20 +12,32 @@ class Pager(list):
 class Ex:
     """Fake exchange."""
     wallet = "0xME"
-    def __init__(s): s.open, s.trades, s.n, s.fail_after, s.fail_at, s.down, s.lag = {}, [], 0, None, None, False, False
+    def __init__(s):
+        s.open, s.ended, s.trades, s.n, s.fail_after, s.fail_at, s.down, s.lag = {}, {}, [], 0, None, None, False, False
+        s.exc, s.stale, s.vague = TimeoutError("lost before arriving"), None, False
+    def _end(s, i, status): s.ended[i] = s.open.pop(i); s.ended[i].status = status
+    def get_order(s, order_id):
+        """stale: how the answer about an ended order is wrong for a while ("live" = old snapshot, "404", "error")."""
+        s._up()
+        if s.stale == "error": raise ConnectionError("down")
+        o = s.open.get(order_id) or (None if s.stale == "404" else s.ended.get(order_id))
+        if o is None: raise b.RequestRejectedError(f"Order {order_id} not found", status=404)
+        return N(**{**vars(o), "status": "LIVE", "size_matched": D(0)}) if s.stale == "live" and order_id in s.ended else o
     def _up(s):
         if s.down: raise ConnectionError("down")
     def list_open_orders(s): s._up(); return Pager(s.open.values())
     def list_account_trades(s, asset_id, after): s._up(); return Pager([] if s.lag else [t for t in s.trades if t.asset_id == asset_id])
     def cancel_orders(s, order_ids):
-        done = [i for i in order_ids if s.open.pop(i, None)]
+        done = [i for i in order_ids if i in s.open]
+        for i in done: s._end(i, "CANCELED")
         return N(canceled=done, not_canceled={})
     def place_limit_order(s, asset_id, side, price, size, post_only, expiration):
         s.n += 1
-        if s.n == s.fail_at: raise TimeoutError("lost before arriving")
+        if s.n == s.fail_at: raise s.exc
         i = f"o{s.n}"
-        s.open[i] = N(id=i, asset_id=asset_id, side=side, price=D(price), original_size=D(size), size_matched=D(0), expiration=expiration)
+        s.open[i] = N(id=i, asset_id=asset_id, side=side, price=D(price), original_size=D(size), size_matched=D(0), expiration=expiration, status="LIVE")
         if s.n == s.fail_after: raise TimeoutError("arrived, answer lost")
+        if s.vague: return N(ok=False, code="unknown", message="?", order_id=None)
         return N(ok=True, order_id=i)
     def fill(s, side="BUY", qty=None):
         cost = D(0)
@@ -34,7 +46,7 @@ class Ex:
             q = min(qty or o.original_size, o.original_size - o.size_matched); o.size_matched += q; cost += q * o.price
             s.trades.append(N(asset_id=o.asset_id, status="CONFIRMED", taker_order_id="x", size=q,
                 maker_orders=[N(order_id=i, asset_id=o.asset_id, side=side, price=o.price, matched_amount=q, maker_address="0xme")]))
-            if o.size_matched >= o.original_size: del s.open[i]
+            if o.size_matched >= o.original_size: s._end(i, "MATCHED")
         return cost
 
 def market(i, hours=10):
@@ -62,15 +74,68 @@ def test_errors_mid_batch_never_break_cap(w, mode):
     assert spent <= 50
 
 def test_all_filled_orders_are_put_up_for_sale_after_lost_answer(w):
-    w.ex.fail_after = 3; w.ex.fill; run(w)
+    w.ex.fail_after = 3; run(w)
     # panic cancelled the ones it knew; the lost one is still resting and fills
     w.ex.fill(); run(w); run(w)
     assert any(o.side == "SELL" for o in w.ex.open.values())
 
-def test_slow_fill_data_never_breaks_cap(w):
-    w.ex.lag = True; spent = D(0)
-    for r in range(25): run(w); spent += w.ex.fill()
+@pytest.mark.parametrize("stale", [None, "live", "404", "error"])
+def test_slow_fill_data_never_breaks_cap(w, stale):
+    w.ex.lag, w.ex.stale, spent = True, stale, D(0)
+    for r in range(200): run(w); spent += w.ex.fill()  # 4000 s, far past SETTLE
     assert 0 < spent <= 20
+    if not stale: assert w.bot.l.net_out() == spent
+
+@pytest.mark.parametrize("stale", ["live", "404", "error"])
+def test_fill_seen_only_after_15_minutes_is_still_counted_and_sold(w, stale):
+    w.pub.ms = [market(1)]; run(w); w.ex.lag, w.ex.stale = True, stale; cost = w.ex.fill()
+    for r in range(50): run(w)  # 1000 s with no sign of the fill
+    assert w.bot.l.net_out() == 0 and w.bot.l.reserved() == cost == 4
+    w.ex.stale = None; run(w)
+    assert w.bot.l.net_out() == cost and sum(o.original_size for o in w.ex.open.values() if o.side == "SELL") == 200
+
+@pytest.mark.parametrize("status,over", [("CANCELED", True), ("canceled", True), ("ORDER_STATUS_CANCELED_MARKET_RESOLVED", True),
+    ("INVALID", True), ("LIVE", False), ("DELAYED", False), ("MATCHED", False), ("SOMETHING_NEW", False)])
+def test_unfilled_order_ends_only_when_the_exchange_says_it_was_cancelled(w, status, over):
+    w.pub.ms = [market(1)]; run(w); ids = list(w.ex.open); w.ex.cancel_orders(ids)
+    for i in ids: w.ex.ended[i].status = status
+    (w.tmp / "STOP").touch(); run(w)
+    assert (w.bot.l.reserved() == 0) == over
+
+@pytest.mark.parametrize("status,freed", [("EXPIRED", True), ("SOMETHING_NEW", True), ("MATCHED", True), ("LIVE", False)])
+def test_expired_bid_with_an_unknown_status_word_is_released_only_after_its_expiry(w, status, freed):
+    w.pub.ms = [market(1, 24 * 30)]; run(w); (w.tmp / "STOP").touch()
+    for i in list(w.ex.open): w.ex._end(i, status)
+    w.c.t = T0 + 6 * 3600 + b.SETTLE - 1; run(w)
+    assert w.bot.l.reserved() == 4
+    w.c.t = T0 + 6 * 3600 + b.SETTLE + 1; run(w)
+    assert (w.bot.l.reserved() == 0) == freed
+
+@pytest.mark.parametrize("exc", [b.UserInputError("expiration too soon"), b.RequestRejectedError("bad order", status=400)])
+def test_order_that_was_never_sent_frees_its_money_and_keeps_other_bids(w, exc):
+    w.ex.fail_at, w.ex.exc = 3, exc; run(w)
+    assert len(w.ex.open) == 10 and w.bot.l.reserved() == 20 and len(w.bot.l.d["orders"]) == 11
+
+@pytest.mark.parametrize("exc", [TimeoutError("lost"), b.RequestRejectedError("bad gateway", status=502), b.RequestRejectedError("timeout", status=408)])
+def test_lost_answer_still_counts_the_money_and_pulls_bids(w, exc):
+    w.ex.fail_at, w.ex.exc = 3, exc; run(w)
+    assert not w.ex.open and w.bot.l.reserved() == 6
+    assert [o["state"] for o in w.bot.l.d["orders"].values()] == ["live", "live", "unknown"]
+
+def test_unclear_refusal_of_an_order_that_really_rests_never_breaks_cap(w):
+    w.ex.vague = True; spent = D(0)
+    for r in range(50): run(w); spent += w.ex.fill()
+    assert 0 < spent <= 20
+
+def test_failed_location_check_pulls_bids_and_keeps_selling(w, monkeypatch):
+    def no_answer(): raise OSError("network down")
+    w.pub.ms = [market(1), market(2)]; run(w); w.ex.fill(qty=D(20))
+    monkeypatch.setattr(b, "geoblocked", no_answer)
+    assert w.bot.check_location() is False; run(w)
+    assert [o.side for o in w.ex.open.values()] == ["SELL"] * 4
+    monkeypatch.setattr(b, "geoblocked", lambda: False); w.pub.ms.append(market(3))
+    assert w.bot.check_location() is True; run(w)
+    assert sum(o.side == "BUY" for o in w.ex.open.values()) == 2
 
 def test_daily_then_total_limit_never_resets(w):
     spent = D(0); days = []

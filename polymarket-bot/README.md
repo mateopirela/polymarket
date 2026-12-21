@@ -2,7 +2,7 @@
 
 Places its own buy orders at 2 cents on Polymarket, then puts whatever fills up for sale at 98 cents. The idea comes from the wallet `0xb9c83c0c351242edfae496a23f3072682cbe1c32` (dawn65-48). It trades NFL half and quarter lines and soccer goals+assists props, within 36 hours of kickoff. It does not follow that wallet's trades.
 
-Status: 13 offline tests pass and the dry run works. No real order has been sent yet, so live order placement is untested.
+Status: 38 offline tests pass and the dry run works. No real order has been sent yet, so live order placement is untested.
 
 ## Setup
 
