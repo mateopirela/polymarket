@@ -1,0 +1,8 @@
+.env
+.venv/
+ledger.json
+ledger.tmp
+.lock
+STOP
+__pycache__/
+.pytest_cache/
