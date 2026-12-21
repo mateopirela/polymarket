@@ -15,6 +15,7 @@ class Ex:
     def __init__(s):
         s.open, s.ended, s.trades, s.n, s.fail_after, s.fail_at, s.down, s.lag = {}, {}, [], 0, None, None, False, False
         s.exc, s.stale, s.vague = TimeoutError("lost before arriving"), None, False
+        s.refuse = None  # callable(n) -> exception to raise for that BUY attempt, or None
     def _end(s, i, status): s.ended[i] = s.open.pop(i); s.ended[i].status = status
     def get_order(s, order_id):
         """stale: how the answer about an ended order is wrong for a while ("live" = old snapshot, "404", "error")."""
@@ -33,6 +34,9 @@ class Ex:
         return N(canceled=done, not_canceled={})
     def place_limit_order(s, asset_id, side, price, size, post_only, expiration):
         s.n += 1
+        if s.refuse and side == "BUY":
+            e = s.refuse(s.n)
+            if e is not None: raise e
         if s.n == s.fail_at: raise s.exc
         i = f"o{s.n}"
         s.open[i] = N(id=i, asset_id=asset_id, side=side, price=D(price), original_size=D(size), size_matched=D(0), expiration=expiration, status="LIVE")
@@ -187,3 +191,71 @@ def test_only_the_wallets_kind_of_markets(w):
     m = market(1); m.slug = "idn1-first-half-total"
     w.pub.list_markets = lambda sports_market_types, **k: Pager([m] if "first_half_totals" in sports_market_types else [])
     run(w); assert not w.ex.open
+
+
+# ---- circuit breaker: repeated identical refusals of new bids pause bidding, never selling
+SIGNER = "the order signer address has to be the address of the API KEY"
+signer_refusal = lambda n: b.RequestRejectedError(SIGNER, status=400)
+
+def test_five_identical_refusals_pause_bidding_and_cost_nothing(w):
+    w.ex.refuse = signer_refusal; run(w)
+    assert w.ex.n == 5 and len(w.bot.l.d["orders"]) == 5          # the batch stopped at the 5th refusal
+    assert all(o["state"] == "done" for o in w.bot.l.d["orders"].values()) and w.bot.l.reserved() == 0
+    assert w.bot.paused_until == T0 + 600
+    for _ in range(20): run(w)                                      # 400 s of rounds: no new attempts, no ledger growth
+    assert w.ex.n == 5 and len(w.bot.l.d["orders"]) == 5
+
+def test_pause_skips_market_listing_too(w):
+    w.ex.refuse = signer_refusal; run(w)
+    w.pub.list_markets = lambda **k: (_ for _ in ()).throw(AssertionError("must not list markets while paused"))
+    w.bot.cycle()
+
+def test_after_cooldown_one_probe_then_pause_again(w):
+    w.ex.refuse = signer_refusal; run(w)
+    w.c.t = T0 + 601; run(w)
+    assert w.ex.n == 6 and w.bot.paused_until == T0 + 601 + 600     # one probe only
+    run(w); assert w.ex.n == 6
+
+def test_bidding_resumes_when_the_refusal_goes_away(w):
+    w.ex.refuse = signer_refusal; run(w)
+    w.ex.refuse = None; w.c.t = T0 + 601; run(w)
+    assert len(w.ex.open) > 0 and w.bot.refusal == ("", 0)
+    assert w.bot.l.reserved() <= 50                                  # the money cap still holds
+
+def test_different_errors_never_trip_the_breaker(w):
+    msgs = iter(range(1000))
+    w.ex.refuse = lambda n: b.RequestRejectedError(f"error {next(msgs) % 2}", status=400)
+    run(w)
+    assert w.bot.paused_until == 0 and w.ex.n > 20
+
+def test_a_success_resets_the_count(w):
+    w.ex.refuse = lambda n: signer_refusal(n) if n % 5 else None    # 4 refusals, 1 success, repeat
+    run(w)
+    assert w.bot.paused_until == 0 and w.ex.n > 20
+
+def test_unclear_outcomes_do_not_count_as_refusals(w):
+    w.ex.refuse = lambda n: b.RequestRejectedError("bad gateway", status=502) if n % 2 else signer_refusal(n)
+    run(w)
+    assert w.bot.paused_until == 0
+    w.ex.refuse = lambda n: TimeoutError("lost")
+    w.bot.refusal = (SIGNER, 4); run(w)
+    assert w.bot.refusal[1] <= 1 and w.bot.paused_until == 0
+
+def test_user_input_errors_with_the_same_text_trip_it_too(w):
+    w.ex.refuse = lambda n: b.UserInputError("expiration too soon"); run(w)
+    assert w.ex.n == 5 and w.bot.paused_until == T0 + 600
+
+def test_sells_and_cancels_continue_while_bidding_is_paused(w):
+    w.bot = w.mk(b.Cfg(bid_usd=D(2), max_total=D(1000), max_daily=D(1000)))
+    run(w); w.ex.fill()                                              # some bids fill
+    w.ex.refuse = signer_refusal
+    w.bot.refusal = (SIGNER, 4); w.c.t += 20; run(w)                 # trips on the next refusal
+    assert w.bot.paused_until > w.c.t
+    run(w, 20)                                                       # paused round: sells still get placed
+    assert any(o.side == "SELL" for o in w.ex.open.values())
+    (w.tmp / "STOP").write_text(""); run(w)
+    assert not any(o.side == "BUY" for o in w.ex.open.values())      # a stop still pulls every bid
+
+def test_breaker_does_not_change_the_ledger_before_send_rule(w):
+    w.ex.refuse = signer_refusal; run(w)
+    assert len(b.Ledger(w.tmp / "ledger.json").d["orders"]) == 5    # every attempt was written down

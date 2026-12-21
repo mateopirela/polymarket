@@ -47,6 +47,8 @@ class Cfg:
     bid_life_s: int = 6 * 3600
     loop_s: int = 20
     max_new: int = 15
+    breaker_n: int = 5          # this many identical refusals of new bids in a row pause bidding...
+    breaker_cooldown_s: int = 600  # ...for this long (one probe bid after that; same refusal pauses again)
 
     @classmethod
     def from_env(cls) -> "Cfg":
@@ -121,6 +123,20 @@ class Bot:
         self.markets: list[Any] = []
         self.sell_retry: dict[str, float] = {}
         self.blocked = False
+        self.refusal: tuple[str, int] = ("", 0)  # (error text, how many BUYs in a row got exactly it)
+        self.paused_until = 0.0
+
+    # ---- circuit breaker: only about new BUYs. Sells and cancels are never held back.
+    def _refused(self, text: str) -> None:
+        msg, n = self.refusal
+        self.refusal = (text, n + 1 if text == msg else 1)
+        if self.refusal[1] >= self.cfg.breaker_n:
+            self.paused_until = self.clock() + self.cfg.breaker_cooldown_s
+            log.warning("circuit breaker: %d BUY attempts in a row refused with %r; no new bids for %d s",
+                        self.refusal[1], text[:120], self.cfg.breaker_cooldown_s)
+
+    def _not_refused(self) -> None:
+        self.refusal = ("", 0)
 
     # ---- orders
     def send(self, token: str, side: str, price: Decimal, size: Decimal, kickoff: float, expires: int | None, why: str) -> bool:
@@ -132,21 +148,36 @@ class Bot:
                  created=self.clock(), expires=expires, kickoff=kickoff, gone=None)
         self.l.d["orders"][key] = o
         self.l.save()  # before sending: if anything below fails, the money is already counted
+        buy = side == "BUY"
         try:
             r = self.secure.place_limit_order(asset_id=token, side=side, price=str(price), size=str(size),
                                               post_only=side == "BUY", expiration=expires)
         except (UserInputError, RequestRejectedError) as e:
             if isinstance(e, RequestRejectedError) and (not 400 <= e.status < 500 or e.status == 408):
+                if buy:
+                    self._not_refused()  # unclear outcome, not a refusal: it stays counted either way
                 raise  # the exchange may have taken it: stays counted
             log.warning("not sent: %s: %s", type(e).__name__, str(e)[:200])  # proof that no order exists
             o["state"] = "done"
             self.l.save()
+            if buy:
+                self._refused(f"{type(e).__name__}: {e}")
             return False
+        except Exception:
+            if buy:
+                self._not_refused()
+            raise
         if r.ok:
             o["id"], o["state"] = str(r.order_id), "live"
+            if buy:
+                self._not_refused()
         elif r.code != "unknown":
             log.warning("rejected: %s %s", r.code, r.message)
             o["state"] = "done"
+            if buy:
+                self._refused(f"{r.code}: {r.message}")
+        elif buy:
+            self._not_refused()
         self.l.save()
         return bool(r.ok)
 
@@ -239,6 +270,8 @@ class Bot:
                     return
                 if self.send(token, "BUY", self.cfg.price, size, kickoff, expires, m.slug or ""):
                     sent += 1
+                if self.clock() < self.paused_until:
+                    return  # circuit breaker tripped mid-round
                 # the ledger knows what is reserved even when the answer was unclear; a dry run has no ledger entries
                 room = self.l.room(self.cfg, today) if self.secure else room - size * self.cfg.price
                 busy.add(token)
@@ -270,6 +303,10 @@ class Bot:
             raise
         if halted:
             log.warning("HALTED (%s): no new bids, still selling", "STOP file" if self.stop.exists() else "location blocked")
+            return
+        if self.clock() < self.paused_until:
+            log.warning("circuit breaker: bidding paused for another %d s (sells and cancels continue)", self.paused_until - self.clock())
+            self.l.save()
             return
         try:
             self.discover()
