@@ -99,7 +99,29 @@ def exchange_snapshot():
         return {"error": f"{type(e).__name__}: {str(e)[:160]}"}
 
 
+def _autostart():
+    """Optional: when DASH_AUTOSTART=1, make sure the supervisor is running (bot.py is
+    started by deploy/supervise.sh, the same loop used in production). Called on each
+    snapshot request; cheap and idempotent."""
+    if os.environ.get("DASH_AUTOSTART") != "1":
+        return
+    try:
+        import subprocess
+        out = subprocess.run(["pgrep", "-f", "supervise.sh"], capture_output=True, text=True).stdout.strip()
+        if out:
+            return
+        sup = os.path.join(ROOT, "..", "deploy", "supervise.sh")
+        if not os.path.exists(sup):
+            return
+        logf = open(os.path.join(ROOT, "bot.log"), "a")
+        subprocess.Popen(["bash", sup], stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                         start_new_session=True, cwd=ROOT)
+    except Exception:
+        pass
+
+
 def snapshot():
+    _autostart()
     led = read_json(LEDGER, {"orders": {}, "low": "0", "day": "", "day_low": "0"})
     orders = list(led.get("orders", {}).values())
     live = [o for o in orders if o.get("state") != "done"]
