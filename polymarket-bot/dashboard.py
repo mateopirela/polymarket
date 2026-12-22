@@ -131,118 +131,113 @@ def snapshot():
     got = sum((D(str(o.get("price", 0))) * D(str(o.get("matched", 0))) for o in sells), D(0))
     reserved = sum((D(str(o.get("price", 0))) * (D(str(o.get("size", 0))) - D(str(o.get("matched", 0)))) for o in live if o.get("side") == "BUY"), D(0))
     fills = [o for o in orders if D(str(o.get("matched", 0))) > 0]
-    log = tail_log(60)
+    log = tail_log(80)
     last_time = markets = room = None
     for line in reversed(log):
         m = re.search(r"(\d\d:\d\d:\d\d)\s+markets (\d+) \| bids open (\d+) \(\$([\d.]+)\) \| net spent \$([\d.-]+) \| room left \$([\d.-]+)", line)
         if m:
             last_time, markets, bids_open, open_usd, net_spent, room = m.groups()
             break
-    interesting = [l for l in log if "paused for another" not in l][-25:]
-    st = read_json(os.path.join(ROOT, "status.json"))
-    ex = exchange_snapshot() if os.environ.get("DASH_LIVE", "1") == "1" else {}
+    st = read_json(os.path.join(ROOT, "status.json")) or {}
+    # bot process alive? status.json is written every cycle
+    alive = False
+    try:
+        alive = bool(st.get("last_cycle")) and (time.time() - float(st["last_cycle"]) < 120)
+    except Exception:
+        pass
+    errs = [l for l in log if re.search(r"failed|error|not sent|rejected|breaker", l, re.I)][-5:]
+    # Bot's own operations only: orders in ledger.json (placed by bot.py). Manual trades on the
+    # account are NOT included.
     return {
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "total_orders": len(orders), "live_orders": len(live), "filled_orders": len(fills),
-        "reserved_usd": str(reserved), "spent_usd": str(spent), "received_usd": str(got), "net_usd": str(spent - got),
-        "day": led.get("day", ""), "day_low": led.get("day_low", "0"), "low": led.get("low", "0"),
-        "live": [{"id": o.get("id"), "side": o.get("side"), "price": o.get("price"), "size": o.get("size"),
-                  "matched": o.get("matched"), "token": o.get("token"), "kickoff": o.get("kickoff"),
-                  "expires": o.get("expires"), "created": o.get("created")}
-                 for o in sorted(live, key=lambda o: o.get("created") or 0)],
-        "fills": [{"id": o.get("id"), "side": o.get("side"), "price": o.get("price"), "size": o.get("size"),
-                   "matched": o.get("matched"), "token": o.get("token"), "state": o.get("state")} for o in fills[-50:]],
+        "alive": alive,
+        "mode": "LIVE" if st.get("live") else ("DRY" if st else "?"),
+        "caps": {"total": st.get("max_total"), "daily": st.get("max_daily"), "bid_usd": st.get("bid_usd"), "bid_price": st.get("bid_price")},
+        "orders_total": len(orders), "open_orders": len(live), "filled_orders": len(fills),
+        "reserved_usd": str(reserved), "spent_usd": str(spent), "received_usd": str(got),
+        "profit_usd": str(got - spent),
         "markets": markets, "room_left": room, "last_log_time": last_time,
-        "log": interesting, "status": st, "exchange": ex,
+        "live": [{"side": o.get("side"), "price": o.get("price"), "size": o.get("size"), "matched": o.get("matched"),
+                  "token": o.get("token"), "expires": o.get("expires"), "id": o.get("id")}
+                 for o in sorted(live, key=lambda o: o.get("created") or 0)],
+        "fills": [{"side": o.get("side"), "price": o.get("price"), "size": o.get("size"), "matched": o.get("matched"),
+                   "token": o.get("token"), "state": o.get("state")} for o in fills[-50:]],
+        "errors": errs,
+        "log": [l for l in log if "paused for another" not in l][-12:],
     }
 
 
-HTML = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Polymarket bot · dashboard</title>
+HTML = r"""<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bot Polymarket</title>
 <style>
-:root{--bg:#0d1117;--card:#161b22;--line:#30363d;--fg:#e6edf3;--mut:#8b949e;--green:#3fb950;--red:#f85149;--amber:#d29922;--blue:#58a6ff}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
-header{display:flex;align-items:center;gap:12px;padding:14px 22px;border-bottom:1px solid var(--line);background:#010409;position:sticky;top:0;z-index:5}
-header h1{font-size:16px;margin:0;font-weight:600}header .dot{width:9px;height:9px;border-radius:50%;background:var(--green);box-shadow:0 0 0 3px rgba(63,185,80,.2)}
-header .sp{flex:1}header .mut{color:var(--mut);font-size:12px}
-main{max-width:1180px;margin:0 auto;padding:20px 18px 40px}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:18px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
-.card .k{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.04em}
-.card .v{font-size:26px;font-weight:650;margin-top:4px;font-variant-numeric:tabular-nums}
+:root{--bg:#0b0f14;--card:#131a22;--line:#243040;--fg:#e8eef5;--mut:#8fa0b3;--green:#38d39f;--red:#ff6b6b;--amber:#ffb454;--blue:#6cb6ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+header{display:flex;align-items:center;gap:12px;padding:16px 22px;border-bottom:1px solid var(--line);background:#070a0e;position:sticky;top:0;z-index:5}
+header h1{font-size:17px;margin:0;font-weight:650}header .sp{flex:1}header .mut{color:var(--mut);font-size:12px}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--red)}.dot.on{background:var(--green);box-shadow:0 0 0 4px rgba(56,211,159,.18)}
+main{max-width:960px;margin:0 auto;padding:22px 16px 50px}
+.state{font-size:13px;color:var(--mut);margin-bottom:14px}
+.state b{color:var(--fg)}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:18px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:15px 16px}
+.card .k{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.05em}
+.card .v{font-size:28px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums}
 .card .s{color:var(--mut);font-size:12px;margin-top:2px}
 .green{color:var(--green)}.red{color:var(--red)}.amber{color:var(--amber)}.blue{color:var(--blue)}
-.grid2{display:grid;grid-template-columns:1.35fr 1fr;gap:14px}@media(max-width:900px){.grid2{grid-template-columns:1fr}}
-section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:14px;min-width:0;overflow:auto}
-section h2{font-size:13px;margin:0 0 10px;color:var(--mut);text-transform:uppercase;letter-spacing:.05em;font-weight:600}
-table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);white-space:nowrap}th{color:var(--mut);font-weight:500;font-size:12px}
-tr:last-child td{border-bottom:0}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
-.pill{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;border:1px solid}.pill.buy{color:var(--green);border-color:rgba(63,185,80,.5);background:rgba(63,185,80,.1)}.pill.sell{color:var(--blue);border-color:rgba(88,166,255,.5);background:rgba(88,166,255,.1)}.pill.live{color:var(--amber);border-color:rgba(210,153,34,.5);background:rgba(210,153,34,.1)}
-#log{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;max-height:360px;overflow:auto;white-space:pre-wrap;color:#c9d1d9}
-#log .w{color:var(--amber)}#log .e{color:var(--red)}#log .l{color:var(--green)}
-.empty{color:var(--mut);padding:10px 0}.foot{color:var(--mut);font-size:12px;margin-top:8px}
+h2{font-size:13px;color:var(--mut);text-transform:uppercase;letter-spacing:.06em;margin:22px 0 8px;font-weight:600}
+.box{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:auto}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line);white-space:nowrap}th{color:var(--mut);font-weight:500;font-size:12px}tr:last-child td{border-bottom:0}
+.pill{display:inline-block;padding:1px 9px;border-radius:99px;font-size:12px;font-weight:600}.pill.buy{color:var(--green);background:rgba(56,211,159,.12)}.pill.sell{color:var(--blue);background:rgba(108,182,255,.12)}.pill.live{color:var(--amber);background:rgba(255,180,84,.12)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--mut)}
+.empty{color:var(--mut);padding:14px 12px}
+details{margin-top:16px;color:var(--mut);font-size:13px}details summary{cursor:pointer}pre{white-space:pre-wrap;background:#0a1017;border:1px solid var(--line);border-radius:10px;padding:10px 12px;max-height:260px;overflow:auto;color:#c3d0dd;font-size:12px}
+.note{color:var(--mut);font-size:12px;margin-top:10px}
 </style></head><body>
-<header><span class="dot" id="dot"></span><h1>Polymarket bot</h1><span class="pill live" id="mode">—</span><span class="sp"></span><span class="mut" id="gen">loading…</span></header>
+<header><span class="dot" id="dot"></span><h1>Bot Polymarket</h1><span class="sp"></span><span class="mut" id="gen">cargando…</span></header>
 <main>
+ <div class="state" id="state">—</div>
  <div class="cards">
-  <div class="card"><div class="k">Cash (pUSD)</div><div class="v" id="cash">—</div><div class="s" id="cash_s">wallet balance</div></div>
-  <div class="card"><div class="k">Reserved</div><div class="v" id="res">—</div><div class="s">in open BUY orders (ledger)</div></div>
-  <div class="card"><div class="k">Spent / received</div><div class="v" id="spent">—</div><div class="s" id="recv_s">fills</div></div>
-  <div class="card"><div class="k">Positions cost</div><div class="v" id="poscost">—</div><div class="s" id="posn">—</div></div>
-  <div class="card"><div class="k">Room left today</div><div class="v" id="room">—</div><div class="s" id="limits">caps</div></div>
+  <div class="card"><div class="k">Ganancia</div><div class="v" id="profit">—</div><div class="s">ventas − compras llenadas</div></div>
+  <div class="card"><div class="k">Órdenes abiertas</div><div class="v" id="open">—</div><div class="s" id="res">—</div></div>
+  <div class="card"><div class="k">Gastado</div><div class="v" id="spent">—</div><div class="s">compras llenadas</div></div>
+  <div class="card"><div class="k">Vendido</div><div class="v" id="recv">—</div><div class="s">ventas llenadas</div></div>
+  <div class="card"><div class="k">Límites</div><div class="v" id="room">—</div><div class="s" id="caps">—</div></div>
  </div>
- <div class="grid2">
-  <section><h2>Open orders (exchange)</h2><div id="live"></div></section>
-  <section><h2>Bot status</h2><div id="status"></div></section>
- </div>
- <section><h2>Positions (exchange)</h2><div id="positions"></div></section>
- <section><h2>Fills (ledger)</h2><div id="fills"></div></section>
- <section><h2>Log (last meaningful lines)</h2><div id="log"></div></section>
- <div class="foot" id="foot"></div>
+ <h2>Órdenes abiertas del bot</h2><div class="box" id="live"></div>
+ <h2>Operaciones llenadas</h2><div class="box" id="fills"></div>
+ <details><summary>Ver últimas líneas del log</summary><pre id="log"></pre></details>
+ <div class="note">Solo se muestran las órdenes que puso el bot (su ledger). No incluye operaciones manuales de la cuenta.</div>
 </main>
 <script>
 const $=id=>document.getElementById(id);
 const usd=x=>'$'+Number(x||0).toFixed(2);
 const esc=s=>String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const when=t=>t?new Date(t*1000).toLocaleString('es-CO',{hour:'2-digit',minute:'2-digit',day:'2-digit',month:'2-digit'}):'—';
 async function tick(){
  try{
   const d=await (await fetch('api/snapshot',{cache:'no-store'})).json();
-  $('gen').textContent='updated '+new Date().toLocaleTimeString();
-  const ex=d.exchange||{}; const st=d.status||{};
-  $('cash').textContent=ex.cash_usd!==undefined?usd(ex.cash_usd):'—';
-  $('res').textContent=usd(d.reserved_usd);
-  $('spent').textContent=usd(d.spent_usd)+' / '+usd(d.received_usd);
-  $('poscost').textContent=ex.positions_cost!==undefined?usd(ex.positions_cost):'—';
-  $('posn').textContent=(ex.positions||[]).length+' positions'+(ex.error?' (exchange error)':'');
+  $('gen').textContent='actualizado '+new Date().toLocaleTimeString();
+  $('dot').className='dot'+(d.alive?' on':'');
+  $('state').innerHTML=d.alive
+    ? `<b class="green">Bot corriendo</b> · modo <b>${esc(d.mode)}</b> · ${d.orders_total} órdenes en total${d.last_log_time?' · última ronda '+esc(d.last_log_time):''}`
+    : `<b class="red">Bot detenido</b> · no está operando ahora mismo`;
+  $('profit').textContent=usd(d.profit_usd); $('profit').className='v '+(Number(d.profit_usd)>0?'green':(Number(d.profit_usd)<0?'red':''));
+  $('open').textContent=d.open_orders; $('res').textContent=usd(d.reserved_usd)+' reservado';
+  $('spent').textContent=usd(d.spent_usd); $('recv').textContent=usd(d.received_usd);
   $('room').textContent=d.room_left!==null&&d.room_left!==undefined?usd(d.room_left):'—';
-  $('limits').textContent=st.max_total?`cap $${st.max_total} total / $${st.max_daily} per day · bid $${st.bid_usd} @ $${st.bid_price}`:'caps: see .env';
-  $('mode').textContent=st.live?'LIVE':'DRY/UNKNOWN';
-  $('recv_s').textContent='spent / received';
-  // open orders from exchange
-  const oo=ex.open_orders||[];
-  if(oo.length){
-   let h='<table><tr><th>Side</th><th>Price</th><th>Shares</th><th>Matched</th><th>ID</th></tr>';
-   for(const o of oo) h+=`<tr><td><span class="pill ${o.side==='BUY'?'buy':'sell'}">${o.side}</span></td><td>$${Number(o.price).toFixed(2)}</td><td>${o.size}</td><td>${o.matched}</td><td class="mono">${esc(o.id.slice(0,18))}…</td></tr>`;
+  $('caps').textContent=d.caps.total?`tope $${d.caps.total} total / $${d.caps.daily} por día`:'—';
+  if(d.live.length){
+   let h='<table><tr><th>Lado</th><th>Precio</th><th>Acciones</th><th>Llenado</th><th>Expira</th></tr>';
+   for(const o of d.live) h+=`<tr><td><span class="pill ${o.side==='BUY'?'buy':'sell'}">${o.side==='BUY'?'COMPRA':'VENTA'}</span></td><td>$${Number(o.price).toFixed(2)}</td><td>${o.size}</td><td>${o.matched}</td><td>${when(o.expires)}</td></tr>`;
    $('live').innerHTML=h+'</table>';
-  } else $('live').innerHTML='<div class="empty">'+(ex.error?('exchange error: '+esc(ex.error)):'No open orders on the exchange.')+'</div>';
-  const rows=[['Orders total',d.total_orders],['Ledger open',d.live_orders],['Filled',d.filled_orders],['Markets seen',d.markets??'—'],['Last log line',d.last_log_time??'—'],['Ledger day',d.day||'—'],['Day low / total low',`$${Number(d.day_low).toFixed(2)} / $${Number(d.low).toFixed(2)}`],['Bot last cycle',st.last_cycle?new Date(st.last_cycle*1000).toLocaleTimeString():'—'],['Bot failures',st.failures??0]];
-  $('status').innerHTML='<table>'+rows.map(([k,v])=>`<tr><td style="color:var(--mut)">${k}</td><td style="text-align:right">${esc(v)}</td></tr>`).join('')+'</table>'+(st.last_error?`<div class="empty red">${esc(st.last_error)}</div>`:'');
-  // positions
-  const pos=ex.positions||[];
-  if(pos.length){
-   let h='<table><tr><th>Market</th><th>Outcome</th><th>Size</th><th>Avg</th><th>Cost</th><th>Value</th><th>PnL</th><th>Status</th></tr>';
-   for(const p of pos) h+=`<tr><td>${esc(p.title.slice(0,55))}</td><td>${esc(p.outcome)}</td><td>${p.size}</td><td>$${Number(p.avg_price).toFixed(3)}</td><td>$${Number(p.cost).toFixed(2)}</td><td>$${Number(p.value).toFixed(2)}</td><td class="${Number(p.pnl)<0?'red':'green'}">$${Number(p.pnl).toFixed(2)}</td><td>${esc(p.status)}</td></tr>`;
-   $('positions').innerHTML=h+'</table>';
-  } else $('positions').innerHTML='<div class="empty">'+(ex.positions_error?esc(ex.positions_error):'No positions.')+'</div>';
-  // fills
+  } else $('live').innerHTML='<div class="empty">No hay órdenes abiertas del bot.</div>';
   if(d.fills.length){
-   let h='<table><tr><th>Side</th><th>Price</th><th>Size</th><th>Matched</th><th>State</th><th>Token</th></tr>';
-   for(const o of d.fills.slice().reverse()) h+=`<tr><td><span class="pill ${o.side==='BUY'?'buy':'sell'}">${o.side}</span></td><td>$${Number(o.price).toFixed(2)}</td><td>${o.size}</td><td>${o.matched}</td><td>${o.state}</td><td class="mono">${esc(String(o.token).slice(0,16))}…</td></tr>`;
+   let h='<table><tr><th>Lado</th><th>Precio</th><th>Acciones</th><th>Llenado</th><th>Estado</th></tr>';
+   for(const o of d.fills.slice().reverse()) h+=`<tr><td><span class="pill ${o.side==='BUY'?'buy':'sell'}">${o.side==='BUY'?'COMPRA':'VENTA'}</span></td><td>$${Number(o.price).toFixed(2)}</td><td>${o.size}</td><td>${o.matched}</td><td>${esc(o.state)}</td></tr>`;
    $('fills').innerHTML=h+'</table>';
-  } else $('fills').innerHTML='<div class="empty">No fills in the ledger yet.</div>';
-  $('log').innerHTML=d.log.slice().reverse().map(l=>{const c=/circuit breaker|paused/.test(l)?'w':/failed|error|not sent|rejected/i.test(l)?'e':/LIVE BUY|REAL MONEY/.test(l)?'l':'';return `<div class="${c}">${esc(l)}</div>`}).join('');
-  $('foot').textContent='Generated '+d.generated+' UTC · ledger.json + bot.log + exchange (read-only)';
- }catch(e){ $('gen').textContent='error: '+e.message; $('dot').style.background='var(--red)'; }
+  } else $('fills').innerHTML='<div class="empty">Todavía no se ha llenado ninguna orden del bot.</div>';
+  $('log').textContent=d.log.slice().reverse().join('\n');
+ }catch(e){ $('gen').textContent='error: '+e.message; $('dot').className='dot'; }
 }
 tick(); setInterval(tick,5000);
 </script></body></html>"""
